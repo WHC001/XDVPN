@@ -107,6 +107,7 @@ final class DebugServer {
             "activeRoutes": vpn.activeRoutes,
         ] as [String: Any]
         dict["config"] = [
+            "profile": vpn.selectedProfile?.displayName ?? "",
             "server": vpn.server,
             "authGroup": vpn.authGroup,
             "user": vpn.user,

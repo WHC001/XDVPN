@@ -31,6 +31,9 @@ enum VPNError: LocalizedError {
     case connectFailed(String)
     case sudoNotConfigured
     case cleanupFailed(String)
+    /// 服务器证书未通过校验。pin 是 openconnect 给出的建议指纹，
+    /// mismatch=true 表示与账户里已记录的指纹不一致。
+    case certificateNotTrusted(pin: String, mismatch: Bool)
 
     var errorDescription: String? {
         switch self {
@@ -39,6 +42,11 @@ enum VPNError: LocalizedError {
         case .connectFailed(let s): return "连接失败：\(s)"
         case .sudoNotConfigured: return "sudo 免密未配置或规则不完整，请重新点击\"一键配置\""
         case .cleanupFailed(let s): return "清理失败：\(s)"
+        case .certificateNotTrusted(_, let mismatch):
+            if mismatch {
+                return "服务器证书与账户里记录的指纹不一致。若服务器确实更换了证书，请先清除已记录指纹再重连。"
+            }
+            return "服务器证书校验失败。可在账户设置里勾选「信任服务器证书」后重连。"
         }
     }
 }
@@ -73,14 +81,20 @@ enum OpenConnectRunner {
         server: String,
         authGroup: String = "",
         user: String,
-        password: String
+        password: String,
+        otp: String? = nil,
+        trustServerCert: Bool = false,
+        serverCertPin: String? = nil
     ) throws {
-        try replaceConnection(
+        _ = try replaceConnection(
             protocolName: protocolName,
             server: server,
             authGroup: authGroup,
             user: user,
-            password: password
+            password: password,
+            otp: otp,
+            trustServerCert: trustServerCert,
+            serverCertPin: serverCertPin
         ) {
             // Callers without split/domain configuration still get the same atomic
             // cleanup -> connect transaction and cannot bypass the operation gate.
@@ -89,15 +103,64 @@ enum OpenConnectRunner {
 
     /// Atomically replaces a privileged tunnel. `prepare` writes the split/domain files
     /// after stale state is gone and before openconnect's route script reads them.
+    ///
+    /// 返回本次新学到的服务器证书指纹；已有指纹或未启用信任时返回 nil。
+    @discardableResult
     static func replaceConnection(
         protocolName: String,
         server: String,
         authGroup: String = "",
         user: String,
         password: String,
+        otp: String? = nil,
+        trustServerCert: Bool = false,
+        serverCertPin: String? = nil,
         prepare: () throws -> Void
-    ) throws {
+    ) throws -> String? {
         try rootTunnelOperationGate.perform {
+            try connectTransaction(
+                protocolName: protocolName,
+                server: server,
+                authGroup: authGroup,
+                user: user,
+                password: password,
+                otp: otp,
+                trustServerCert: trustServerCert,
+                serverCertPin: serverCertPin,
+                prepare: prepare
+            )
+        }
+    }
+
+    /// 首次开启「信任服务器证书」时还不知道指纹：openconnect 会先因证书校验失败退出，
+    /// 从输出里取回它建议的 pin-sha256 后，重新做一遍完整事务再连。
+    private static func connectTransaction(
+        protocolName: String,
+        server: String,
+        authGroup: String,
+        user: String,
+        password: String,
+        otp: String?,
+        trustServerCert: Bool,
+        serverCertPin: String?,
+        prepare: () throws -> Void
+    ) throws -> String? {
+        try cleanupUnlocked()
+        try prepare()
+        do {
+            try connectUnlocked(
+                protocolName: protocolName,
+                server: server,
+                authGroup: authGroup,
+                user: user,
+                password: password,
+                otp: otp,
+                serverCert: serverCertPin
+            )
+            return nil
+        } catch VPNError.certificateNotTrusted(let pin, false)
+            where trustServerCert && normalizedPin(serverCertPin) == nil
+        {
             try cleanupUnlocked()
             try prepare()
             try connectUnlocked(
@@ -105,8 +168,11 @@ enum OpenConnectRunner {
                 server: server,
                 authGroup: authGroup,
                 user: user,
-                password: password
+                password: password,
+                otp: otp,
+                serverCert: pin
             )
+            return pin
         }
     }
 
@@ -115,7 +181,9 @@ enum OpenConnectRunner {
         server: String,
         authGroup: String,
         user: String,
-        password: String
+        password: String,
+        otp: String?,
+        serverCert: String?
     ) throws {
         guard protocols.contains(protocolName) else { throw VPNError.invalidProtocol }
         // 清掉可能残留的旧 pid 文件（openconnect 会创建新的，但防御一下）
@@ -130,10 +198,13 @@ enum OpenConnectRunner {
             SudoersInstaller.openconnectWrapperPath,
             "--protocol", protocolName,
             "--user", user,
-        ] + authGroupArguments(authGroup, separate: true) + [
-            "--server",
-            server,
-        ]
+        ] + authGroupArguments(authGroup, separate: true)
+            + otpArguments(otp)
+            + serverCertArguments(serverCert)
+            + [
+                "--server",
+                server,
+            ]
 
         let stdin = Pipe()
         let stderr = Pipe()
@@ -149,7 +220,8 @@ enum OpenConnectRunner {
         pendingConnection.register(proc.processIdentifier)
         defer { pendingConnection.clear(proc.processIdentifier) }
 
-        stdin.fileHandleForWriting.write(Data((password + "\n").utf8))
+        // --passwd-on-stdin 下第一行是密码；需要二次验证码时第二行是验证码。
+        stdin.fileHandleForWriting.write(Data(stdinPayload(password: password, otp: otp).utf8))
         try? stdin.fileHandleForWriting.close()
 
         let failure = try waitForConnectionProcess(proc, stderr: stderr)
@@ -159,7 +231,15 @@ enum OpenConnectRunner {
         {
             throw VPNError.sudoNotConfigured
         }
-        if !failure.isEmpty { throw VPNError.connectFailed(describeFailure(failure)) }
+        if !failure.isEmpty {
+            if let pin = ServerCertPin.extract(from: failure) {
+                throw VPNError.certificateNotTrusted(
+                    pin: pin,
+                    mismatch: normalizedPin(serverCert) != nil
+                )
+            }
+            throw VPNError.connectFailed(describeFailure(failure))
+        }
     }
 
     // MARK: - Cleanup（== Disconnect）
@@ -230,13 +310,61 @@ enum OpenConnectRunner {
     }
 
     /// 启动纯代理模式：openconnect + ocproxy，user 身份，无 sudo。
+    /// 返回本次新学到的服务器证书指纹；已有指纹或未启用信任时返回 nil。
     /// 调用线程：**不要** MainActor（同步阻塞等到 connect 完成）
+    @discardableResult
     static func connectProxyMode(
         protocolName: String,
         server: String,
         authGroup: String = "",
         user: String,
         password: String,
+        otp: String? = nil,
+        trustServerCert: Bool = false,
+        serverCertPin: String? = nil,
+        dnsServers: [String] = [],
+        socksPort: UInt16
+    ) throws -> String? {
+        do {
+            try launchProxyMode(
+                protocolName: protocolName,
+                server: server,
+                authGroup: authGroup,
+                user: user,
+                password: password,
+                otp: otp,
+                serverCert: serverCertPin,
+                dnsServers: dnsServers,
+                socksPort: socksPort
+            )
+            return nil
+        } catch VPNError.certificateNotTrusted(let pin, false)
+            where trustServerCert && normalizedPin(serverCertPin) == nil
+        {
+            try launchProxyMode(
+                protocolName: protocolName,
+                server: server,
+                authGroup: authGroup,
+                user: user,
+                password: password,
+                otp: otp,
+                serverCert: pin,
+                dnsServers: dnsServers,
+                socksPort: socksPort
+            )
+            return pin
+        }
+    }
+
+    private static func launchProxyMode(
+        protocolName: String,
+        server: String,
+        authGroup: String,
+        user: String,
+        password: String,
+        otp: String?,
+        serverCert: String?,
+        dnsServers: [String],
         socksPort: UInt16
     ) throws {
         guard protocols.contains(protocolName) else { throw VPNError.invalidProtocol }
@@ -256,7 +384,10 @@ enum OpenConnectRunner {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: openconnectBin)
-        proc.arguments = [
+        // 和 wrapper 一致：stdin 上那一行只当密码用，其余提问一律不回答。否则登录页多出
+        // 一个下拉框（如认证组）时，openconnect 会把密码读成那一项的答案，再原样印进报错。
+        // 有二次验证码时必须去掉 --non-inter，openconnect 才会从 stdin 读第二行。
+        var arguments = [
             "--background",
             "--cafile=" + caFilePath,
             // 客户端每 5s 主动 DPD 探死链：服务端 idle 踢会话 / DTLS 假死后秒级被发现，
@@ -265,16 +396,22 @@ enum OpenConnectRunner {
             "--pid-file=" + proxyModePidPath,
             "--script-tun",
             // openconnect 通过 sh -c 执行 script string，所以 ocproxy 路径要 quote
-            "--script", "'\(ocproxyBin)' -D \(socksPort)",
+            "--script", proxyScriptCommand(
+                ocproxyBin: ocproxyBin,
+                socksPort: socksPort,
+                dnsServers: dnsServers
+            ),
             "--protocol", protocolName,
-            // 和 wrapper 一致：stdin 上那一行只当密码用，其余提问一律不回答。否则登录页多出
-            // 一个下拉框（如认证组）时，openconnect 会把密码读成那一项的答案，再原样印进报错。
             "--passwd-on-stdin",
-            "--non-inter",
-            "--user", user,
-        ] + authGroupArguments(authGroup, separate: false) + [
-            server,
         ]
+        if normalizedOTP(otp) == nil {
+            arguments.append("--non-inter")
+        }
+        arguments += ["--user", user]
+        arguments += authGroupArguments(authGroup, separate: false)
+        arguments += serverCertArguments(serverCert, separate: false)
+        arguments.append(server)
+        proc.arguments = arguments
 
         let stdin = Pipe()
         let stderr = Pipe()
@@ -289,11 +426,20 @@ enum OpenConnectRunner {
         pendingConnection.register(proc.processIdentifier)
         defer { pendingConnection.clear(proc.processIdentifier) }
 
-        stdin.fileHandleForWriting.write(Data((password + "\n").utf8))
+        // --passwd-on-stdin 下第一行是密码；需要二次验证码时第二行是验证码。
+        stdin.fileHandleForWriting.write(Data(stdinPayload(password: password, otp: otp).utf8))
         try? stdin.fileHandleForWriting.close()
 
         let failure = try waitForConnectionProcess(proc, stderr: stderr)
-        if !failure.isEmpty { throw VPNError.connectFailed(describeFailure(failure)) }
+        if !failure.isEmpty {
+            if let pin = ServerCertPin.extract(from: failure) {
+                throw VPNError.certificateNotTrusted(
+                    pin: pin,
+                    mismatch: normalizedPin(serverCert) != nil
+                )
+            }
+            throw VPNError.connectFailed(describeFailure(failure))
+        }
     }
 
     /// 缺认证组或认证组填错时，换成一句列出可选项的话；其他失败原样返回。
@@ -309,6 +455,60 @@ enum OpenConnectRunner {
         let group = authGroup.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !group.isEmpty else { return [] }
         return separate ? ["--authgroup", group] : ["--authgroup=" + group]
+    }
+
+    /// 服务器证书指纹。只接受 ServerCertPin 认可的 pin-sha256 格式；
+    /// 未启用信任或还没学到指纹时不追加任何参数，行为与旧版一致。
+    private static func serverCertArguments(_ pin: String?, separate: Bool = true) -> [String] {
+        guard let pin = normalizedPin(pin), ServerCertPin.isValid(pin) else { return [] }
+        return separate ? ["--servercert", pin] : ["--servercert=" + pin]
+    }
+
+    private static func normalizedPin(_ pin: String?) -> String? {
+        let value = pin?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+
+    /// 二次验证码会作为 stdin 的一行喂给 openconnect。去掉空白和控制字符，
+    /// 避免粘贴时带进来的换行变成额外的回答。不记录、不落盘。
+    private static func normalizedOTP(_ otp: String?) -> String? {
+        guard let otp else { return nil }
+        let scalars = otp.unicodeScalars.filter {
+            !CharacterSet.whitespacesAndNewlines.contains($0)
+                && !CharacterSet.controlCharacters.contains($0)
+        }
+        let value = String(String.UnicodeScalarView(scalars))
+        return value.isEmpty ? nil : value
+    }
+
+    /// wrapper 只认这个开关；它负责在给 openconnect 传参时去掉 `--non-inter`。
+    private static func otpArguments(_ otp: String?) -> [String] {
+        normalizedOTP(otp) == nil ? [] : ["--otp-on-stdin"]
+    }
+
+    /// 密码在第一行；有验证码时第二行是验证码。
+    private static func stdinPayload(password: String, otp: String?) -> String {
+        guard let code = normalizedOTP(otp) else { return password + "\n" }
+        return password + "\n" + code + "\n"
+    }
+
+    /// ocproxy 只从 `INTERNAL_IP4_DNS` 环境变量读取 DNS；服务器没下发 DNS 时
+    /// openconnect 会显式 unset 它，所以在 shell 里给 ocproxy 进程重新赋值。
+    /// 只拼接再次校验过的 IPv4，避免 `--script` 字符串被注入。
+    private static func proxyScriptCommand(
+        ocproxyBin: String,
+        socksPort: UInt16,
+        dnsServers: [String]
+    ) -> String {
+        let base = "'\(ocproxyBin)' -D \(socksPort)"
+        let dns = dnsServers.filter(isValidIPv4).prefix(3).joined(separator: " ")
+        guard !dns.isEmpty else { return base }
+        return "INTERNAL_IP4_DNS='\(dns)' exec \(base)"
+    }
+
+    private static func isValidIPv4(_ s: String) -> Bool {
+        var addr = in_addr()
+        return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
     }
 
     static func cancelPendingConnection() {

@@ -50,13 +50,43 @@ final class TrafficMonitor: ObservableObject {
 final class VPNController: ObservableObject {
     // MARK: - 表单
 
-    @Published var protocolName: String = "anyconnect"
-    @Published var server: String = ""
+    // 这些字段属于「当前账户」。任何一次编辑都要回写到 profiles 里，
+    // 保证切换账户时不会丢掉还没连接过的改动。
+    @Published var protocolName: String = "anyconnect" {
+        didSet { formFieldChanged() }
+    }
+    @Published var server: String = "" {
+        didSet { formFieldChanged() }
+    }
     /// 认证组，可选。服务器登录页有「组」下拉框时才需要填。
-    @Published var authGroup: String = ""
-    @Published var user: String = ""
+    @Published var authGroup: String = "" {
+        didSet { formFieldChanged() }
+    }
+    @Published var user: String = "" {
+        didSet { formFieldChanged() }
+    }
     @Published var password: String = ""
-    @Published var rememberPassword: Bool = true
+    @Published var rememberPassword: Bool = true {
+        didSet { formFieldChanged() }
+    }
+    /// 信任服务器证书：首次连接自动记录指纹，之后只接受同一张证书。
+    @Published var trustServerCertificate: Bool = false {
+        didSet { formFieldChanged() }
+    }
+    /// 认证需要二次验证码：手动连接前弹窗输入，自动连接会跳过该账户。
+    @Published var requiresOTP: Bool = false {
+        didSet { formFieldChanged() }
+    }
+    /// 自定义 DNS 服务器（IPv4，逗号/空格分隔）。空 = 不指定，沿用服务器下发/系统 DNS。
+    @Published var dnsServers: String = "" {
+        didSet { formFieldChanged() }
+    }
+
+    // MARK: - 多账户
+
+    /// 账户列表：每个账户 = 表单里除密码外的全部字段。
+    @Published private(set) var profiles: [VPNProfile] = []
+    @Published private(set) var selectedProfileID: UUID?
     /// 启动时自动连接 —— 远程维护机器场景：开机/重启后无需人工操作即可上线
     @Published var autoConnectOnLaunch: Bool = false {
         didSet { UserDefaults.standard.set(autoConnectOnLaunch, forKey: "xdvpn.autoConnectOnLaunch") }
@@ -230,6 +260,8 @@ final class VPNController: ObservableObject {
     /// 睡前是否连着 → 醒来自动重连
     private var shouldReconnectAfterWake = false
     private var isLoadingPrefs = false
+    /// 正在把账户灌进表单时，跳过字段 didSet 的回写，避免覆盖账户列表
+    private var isApplyingProfile = false
 
     /// 当前模式映射到纯核心的 RunMode
     private var coreMode: RunMode {
@@ -359,7 +391,165 @@ final class VPNController: ObservableObject {
 
     private var keychainAccount: String { "\(user)@\(server)" }
 
+    var selectedProfile: VPNProfile? {
+        guard let id = selectedProfileID else { return nil }
+        return profiles.first { $0.id == id }
+    }
+
+    // MARK: - 多账户
+
+    /// 切换账户。连接中/连接后不允许切换（表单同样处于禁用态），
+    /// 避免把凭据换成另一套而底层进程还挂在旧账号上。
+    func selectProfile(_ id: UUID) {
+        guard id != selectedProfileID,
+              !isBusy, !isConnected, !isConnecting,
+              let profile = profiles.first(where: { $0.id == id }) else { return }
+        syncCurrentProfileFromForm()
+        selectedProfileID = id
+        applyProfile(profile)
+        persistProfiles()
+        statusText = canConnect
+            ? "已切换到账户「\(profile.displayName)」"
+            : "已切换到账户「\(profile.displayName)」，请补全配置"
+    }
+
+    /// 新建一个空账户并选中，供用户直接填写。
+    func addProfile() {
+        guard !isBusy, !isConnected else { return }
+        syncCurrentProfileFromForm()
+        let profile = VPNProfile()
+        profiles.append(profile)
+        selectedProfileID = profile.id
+        applyProfile(profile)
+        persistProfiles()
+        statusText = "已新建账户，填写服务器和用户名后连接"
+    }
+
+    /// 复制当前账户（同一套服务器/用户名，密码共用 Keychain 条目）。
+    func duplicateSelectedProfile() {
+        guard !isBusy, !isConnected, let current = selectedProfile else { return }
+        syncCurrentProfileFromForm()
+        let name = current.name.isEmpty ? "\(current.displayName) 副本" : "\(current.name) 副本"
+        let copy = VPNProfile(
+            name: name,
+            protocolName: current.protocolName,
+            server: current.server,
+            authGroup: current.authGroup,
+            user: current.user,
+            rememberPassword: current.rememberPassword,
+            trustServerCert: current.trustServerCert,
+            serverCertPin: current.serverCertPin,
+            requiresOTP: current.requiresOTP,
+            dnsServers: current.dnsServers
+        )
+        profiles.append(copy)
+        selectedProfileID = copy.id
+        applyProfile(copy)
+        persistProfiles()
+        statusText = "已复制账户「\(copy.displayName)」"
+    }
+
+    func renameSelectedProfile(to newName: String) {
+        guard let id = selectedProfileID,
+              let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard profiles[index].name != trimmed else { return }
+        profiles[index].name = trimmed
+        persistProfiles()
+    }
+
+    /// 删除当前账户，并切换到相邻账户。
+    /// 只有没有其他账户共用同一 `user@server` 时才删 Keychain 里的密码。
+    func deleteSelectedProfile() {
+        guard profiles.count > 1, !isBusy, !isConnected,
+              let id = selectedProfileID,
+              let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        let removed = profiles.remove(at: index)
+        let removedKey = "\(removed.user)@\(removed.server)"
+        if !profiles.contains(where: { "\($0.user)@\($0.server)" == removedKey }) {
+            KeychainStore.delete(account: removedKey)
+        }
+        let next = profiles[min(index, profiles.count - 1)]
+        selectedProfileID = next.id
+        applyProfile(next)
+        persistProfiles()
+        statusText = "已删除账户「\(removed.displayName)」"
+    }
+
+    /// 字段编辑/连接成功/保存偏好时，把当前表单写回选中账户。
+    private func formFieldChanged() {
+        guard !isApplyingProfile else { return }
+        syncCurrentProfileFromForm()
+    }
+
+    private func syncCurrentProfileFromForm() {
+        guard let id = selectedProfileID,
+              let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        var updated = profiles[index]
+        updated.protocolName = protocolName
+        updated.server = server
+        updated.authGroup = authGroup
+        updated.user = user
+        updated.rememberPassword = rememberPassword
+        updated.trustServerCert = trustServerCertificate
+        updated.requiresOTP = requiresOTP
+        updated.dnsServers = dnsServers
+        guard updated != profiles[index] else { return }
+        profiles[index] = updated
+        persistProfiles()
+    }
+
+    /// 首次连接学到的指纹写回当前账户，之后连接直接用同一指纹。
+    private func recordServerCertPin(_ pin: String) {
+        guard let id = selectedProfileID,
+              let index = profiles.firstIndex(where: { $0.id == id }),
+              profiles[index].serverCertPin != pin else { return }
+        profiles[index].serverCertPin = pin
+        persistProfiles()
+    }
+
+    /// 服务器更换证书后，允许清除旧指纹，下次连接重新学习。
+    func clearServerCertPin() {
+        guard let id = selectedProfileID,
+              let index = profiles.firstIndex(where: { $0.id == id }),
+              profiles[index].serverCertPin != nil else { return }
+        profiles[index].serverCertPin = nil
+        persistProfiles()
+        statusText = "已清除服务器证书指纹，下次连接会重新记录"
+    }
+
+    /// 账户 → 表单。密码不进账户模型，按 user@server 从 Keychain 重新读取。
+    private func applyProfile(_ profile: VPNProfile) {
+        isApplyingProfile = true
+        protocolName = profile.protocolName
+        server = profile.server
+        authGroup = profile.authGroup
+        user = profile.user
+        rememberPassword = profile.rememberPassword
+        trustServerCertificate = profile.trustServerCert
+        requiresOTP = profile.requiresOTP
+        dnsServers = profile.dnsServers
+        password = ""
+        isApplyingProfile = false
+        if rememberPassword, !user.isEmpty, !server.isEmpty {
+            password = KeychainStore.load(account: keychainAccount) ?? ""
+        }
+    }
+
+    private func persistProfiles() {
+        let d = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(profiles) {
+            d.set(data, forKey: "xdvpn.profiles")
+        }
+        if let id = selectedProfileID {
+            d.set(id.uuidString, forKey: "xdvpn.selectedProfile")
+        } else {
+            d.removeObject(forKey: "xdvpn.selectedProfile")
+        }
+    }
+
     func savePrefs() {
+        syncCurrentProfileFromForm()
         let d = UserDefaults.standard
         d.set(protocolName, forKey: "xdvpn.protocol")
         d.set(server, forKey: "xdvpn.server")
@@ -375,11 +565,16 @@ final class VPNController: ObservableObject {
         d.set(splitCustom, forKey: "xdvpn.split.custom")
         d.set(splitDomains, forKey: "xdvpn.split.domains")
         saveWiFiOnDemandRules()
+        persistProfiles()
     }
 
     private func loadPrefs() {
         isLoadingPrefs = true
-        defer { isLoadingPrefs = false }
+        isApplyingProfile = true
+        defer {
+            isLoadingPrefs = false
+            isApplyingProfile = false
+        }
 
         let d = UserDefaults.standard
         protocolName = d.string(forKey: "xdvpn.protocol") ?? "anyconnect"
@@ -411,8 +606,37 @@ final class VPNController: ObservableObject {
         socks5Enabled = (d.object(forKey: "xdvpn.socks5.enabled") as? Bool) ?? true
         let savedPort = d.integer(forKey: "xdvpn.socks5.port")
         socks5Port = (savedPort >= 1024 && savedPort <= 65535) ? savedPort : 5180
-        if rememberPassword, !user.isEmpty, !server.isEmpty {
-            password = KeychainStore.load(account: keychainAccount) ?? ""
+
+        // 多账户：优先读账户列表；首次升级时把旧版单账号配置迁移成一个账户。
+        if let data = d.data(forKey: "xdvpn.profiles"),
+           let decoded = try? JSONDecoder().decode([VPNProfile].self, from: data),
+           !decoded.isEmpty {
+            profiles = decoded
+            if let raw = d.string(forKey: "xdvpn.selectedProfile"),
+               let id = UUID(uuidString: raw),
+               decoded.contains(where: { $0.id == id }) {
+                selectedProfileID = id
+            } else {
+                selectedProfileID = decoded.first?.id
+            }
+        } else {
+            let migrated = VPNProfile(
+                protocolName: protocolName,
+                server: server,
+                authGroup: authGroup,
+                user: user,
+                rememberPassword: rememberPassword,
+                requiresOTP: requiresOTP
+            )
+            profiles = [migrated]
+            selectedProfileID = migrated.id
+            // 迁移结果立即落盘，之后的启动都走账户列表这条路径
+            persistProfiles()
+        }
+
+        // 选中账户是配置的唯一来源；密码由 applyProfile 从 Keychain 重新读取。
+        if let profile = selectedProfile {
+            applyProfile(profile)
         }
     }
 
@@ -434,6 +658,8 @@ final class VPNController: ObservableObject {
 
     nonisolated static let splitConfPath = "/tmp/xdvpn-split.conf"
     nonisolated static let domainConfPath = "/tmp/xdvpn-split-domains.conf"
+    /// 自定义 DNS（IPv4，一行一个）。route-script 优先于服务器下发的 DNS。
+    nonisolated static let dnsConfPath = "/tmp/xdvpn-dns.conf"
 
     /// 按当前 UI 状态收集并校验 CIDR。非法的静默丢弃。
     func collectSplitCIDRs() -> [String] {
@@ -456,6 +682,35 @@ final class VPNController: ObservableObject {
 
     func collectDomainSuffixes() -> [String] {
         DomainRules.parseSuffixList(splitDomains)
+    }
+
+    /// 账户里配置的 DNS 服务器。只接受 IPv4（ocproxy 的 lwIP 与 route-script 都按
+    /// 点分十进制传给系统），非法项静默丢弃；最多取 3 个（DNS 状态里的常见上限）。
+    func collectDNSServers() -> [String] {
+        var seen = Set<String>()
+        return dnsServers
+            .components(separatedBy: CharacterSet(charactersIn: ", \n\t"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && Self.isValidIPv4($0) }
+            .filter { seen.insert($0).inserted }
+            .prefix(3)
+            .map { $0 }
+    }
+
+    nonisolated static func isValidIPv4(_ s: String) -> Bool {
+        var addr = in_addr()
+        return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    /// 供 detached task 调用（非 MainActor）。空列表 → 删除旧文件，避免沿用上次账户的 DNS。
+    nonisolated static func writeDNSConfFile(_ servers: [String]) {
+        let path = dnsConfPath
+        if servers.isEmpty {
+            try? FileManager.default.removeItem(atPath: path)
+        } else {
+            let content = servers.joined(separator: "\n") + "\n"
+            try? content.write(toFile: path, atomically: true, encoding: .utf8)
+        }
     }
 
     /// 基础 CIDR 语法校验：X.X.X.X/N，N∈[0,32]，四段 0–255。
@@ -916,6 +1171,25 @@ final class VPNController: ObservableObject {
     func connect(silent: Bool = false) {
         if silent, isWiFiPolicyBlockingAutomaticConnect(trigger: "自动连接") { return }
         guard canConnect else { return }
+
+        // 需要二次验证码的账户：手动连接先收码；自动连接（启动 / Wi-Fi 按需 / 掉线重连）
+        // 无人值守，无法输入验证码 → 直接跳过并提示用户手动连接。
+        var pendingOTP: String?
+        if requiresOTP {
+            guard !silent else {
+                cancelAutoReconnect()
+                statusText = "账户需要二次验证码，已跳过自动连接，请手动连接"
+                appLog(.warn, "账户「\(selectedProfile?.displayName ?? user)」需要二次验证码，跳过自动连接")
+                return
+            }
+            guard let code = promptForOTP() else {
+                statusText = "已取消连接（未输入二次验证码）"
+                appLog(.info, "用户取消输入二次验证码")
+                return
+            }
+            pendingOTP = code
+        }
+
         isBusy = true
         isConnecting = true
         statusText = silent ? "正在自动重连…" : "正在连接…"
@@ -923,13 +1197,17 @@ final class VPNController: ObservableObject {
         appLog(.info, silent ? "开始自动重连（\(mode.label)）" : "用户发起连接（\(mode.label)）")
 
         let p = protocolName, s = server, g = authGroup, u = user, pw = password
+        let otp = pendingOTP
         let remember = rememberPassword
+        let trustCert = trustServerCertificate
+        let knownCertPin = selectedProfile?.serverCertPin
         let account = keychainAccount
         let proxyMode = mode == .proxy
         let socksPort = UInt16(socks5Port)
         let splitOn = mode == .split
         let splitCIDRs = collectSplitCIDRs()
         let domainSuffixes = collectDomainSuffixes()
+        let dns = collectDNSServers()
         let attemptID = UUID()
         connectionAttemptID = attemptID
 
@@ -940,7 +1218,7 @@ final class VPNController: ObservableObject {
             OpenConnectRunner.disconnectProxyMode()
 
             // 连接
-            let result: Result<Void, Error>
+            let result: Result<String?, Error>
             do {
                 // init 的 self-heal 是唯一会在没有状态机 completion 的情况下先行 cleanup
                 // 的路径。显式等待它，不能依赖 NSLock 的非 FIFO 唤醒顺序。
@@ -949,27 +1227,35 @@ final class VPNController: ObservableObject {
                     throw VPNError.cleanupFailed(cleanupErrorMessage)
                 }
                 if !silent { try await BiometricGate.ensure() }
+                let learnedPin: String?
                 if proxyMode {
                     if rootCleanupRequired { try OpenConnectRunner.cleanup() }
                     guard !Task.isCancelled else { return }
-                    try OpenConnectRunner.connectProxyMode(
+                    learnedPin = try OpenConnectRunner.connectProxyMode(
                         protocolName: p, server: s, authGroup: g, user: u, password: pw,
+                        otp: otp,
+                        trustServerCert: trustCert, serverCertPin: knownCertPin,
+                        dnsServers: dns,
                         socksPort: socksPort
                     )
                 } else {
-                    try OpenConnectRunner.replaceConnection(
+                    learnedPin = try OpenConnectRunner.replaceConnection(
                         protocolName: p,
                         server: s,
                         authGroup: g,
                         user: u,
-                        password: pw
+                        password: pw,
+                        otp: otp,
+                        trustServerCert: trustCert,
+                        serverCertPin: knownCertPin
                     ) {
                         guard !Task.isCancelled else { throw CancellationError() }
                         Self.writeSplitConfFile(enabled: splitOn, cidrs: splitCIDRs)
                         Self.writeDomainConfFile(enabled: splitOn, domains: domainSuffixes)
+                        Self.writeDNSConfFile(dns)
                     }
                 }
-                result = .success(())
+                result = .success(learnedPin)
             } catch {
                 result = .failure(error)
             }
@@ -981,7 +1267,10 @@ final class VPNController: ObservableObject {
                 self.isConnecting = false
                 self.isBusy = false
                 switch result {
-                case .success:
+                case .success(let learnedPin):
+                    if let learnedPin {
+                        self.recordServerCertPin(learnedPin)
+                    }
                     if remember {
                         KeychainStore.save(password: pw, account: account)
                     } else {
@@ -1035,6 +1324,25 @@ final class VPNController: ObservableObject {
             }
         }
         connectionTask = task
+    }
+
+    /// 二次验证码输入。返回 nil 表示取消（空输入也按取消处理，避免把密码当成验证码回答）。
+    /// 用 NSAlert 而不是 sheet：从菜单栏发起连接时主窗口可能是关闭的。
+    private func promptForOTP() -> String? {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "输入二次验证码"
+        alert.informativeText =
+            "账户「\(selectedProfile?.displayName ?? keychainAccount)」需要二次验证码。"
+        alert.addButton(withTitle: "连接")
+        alert.addButton(withTitle: "取消")
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "验证码"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let code = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return code.isEmpty ? nil : code
     }
 
     func disconnect() {

@@ -7,7 +7,7 @@ enum SudoersInstaller {
     /// 不匹配 → sudoConfigured=false → UI 自动提示"一键配置"覆盖升级。
     // 14 而不是 12/13：v12 已被某 fork 发布过，v13 被 PR #11 占用。取更大的号，
     // 确保这两种安装都会把本机 helper 判为需要升级。
-    static let helperVersion = 15
+    static let helperVersion = 18
 
     static let sudoersPath = "/etc/sudoers.d/xdvpn"
     static let privilegedHelperParentDir = "/Library/PrivilegedHelperTools"
@@ -125,7 +125,7 @@ enum SudoersInstaller {
         PID_FILE="/tmp/xdvpn.pid"
 
         usage() {
-            echo "usage: xdvpn-openconnect --protocol <protocol> --user <user> [--authgroup <group>] --server <server>" >&2
+            echo "usage: xdvpn-openconnect --protocol <protocol> --user <user> [--authgroup <group>] [--servercert <pin>] [--otp-on-stdin] --server <server>" >&2
             exit 64
         }
 
@@ -133,6 +133,10 @@ enum SudoersInstaller {
         USERNAME=""
         SERVER=""
         AUTHGROUP=""
+        SERVERCERT=""
+        # 需要二次验证码时，stdin 上除密码外还有第二行验证码，
+        # 此时必须去掉 --non-inter，让 openconnect 继续从 stdin 读码。
+        NON_INTER="--non-inter"
 
         while [ "$#" -gt 0 ]; do
             case "$1" in
@@ -152,6 +156,13 @@ enum SudoersInstaller {
                 [ "$#" -ge 2 ] && [ -n "$2" ] || usage
                 AUTHGROUP="$2"
                 shift 2 ;;
+              --servercert)
+                [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+                SERVERCERT="$2"
+                shift 2 ;;
+              --otp-on-stdin)
+                NON_INTER=""
+                shift ;;
               *)
                 usage ;;
             esac
@@ -163,6 +174,18 @@ enum SudoersInstaller {
           \#(protocolPattern)) ;;
           *) echo "unsupported protocol: $PROTOCOL" >&2; exit 64 ;;
         esac
+
+        # 证书指纹只允许 openconnect 建议的 pin-sha256:<base64>，避免通过这个参数
+        # 把其他选项塞进 openconnect 命令行。
+        if [ -n "$SERVERCERT" ]; then
+            case "$SERVERCERT" in
+              pin-sha256:*) ;;
+              *) echo "invalid servercert: $SERVERCERT" >&2; exit 64 ;;
+            esac
+            case "${SERVERCERT#pin-sha256:}" in
+              ""|*[!A-Za-z0-9+/=]*) echo "invalid servercert: $SERVERCERT" >&2; exit 64 ;;
+            esac
+        fi
 
         if [ ! -x "$OPENCONNECT" ]; then
             echo "openconnect not executable: $OPENCONNECT" >&2
@@ -179,6 +202,7 @@ enum SudoersInstaller {
 
         # 认证组是可选的：不传时 openconnect 的参数与旧版完全一致。
         # ${AUTHGROUP:+…} 展开成零个或一个参数，组名里的空格不会被拆开。
+        # 没有验证码时 NON_INTER 保持不变，参数与旧版逐字节一致。
         exec "$OPENCONNECT" \
             --background \
             --cafile="$CA_FILE" \
@@ -188,7 +212,8 @@ enum SudoersInstaller {
             --passwd-on-stdin \
             --user="$USERNAME" \
             ${AUTHGROUP:+"--authgroup=$AUTHGROUP"} \
-            --non-inter \
+            ${SERVERCERT:+"--servercert=$SERVERCERT"} \
+            ${NON_INTER:+"--non-inter"} \
             -- "$SERVER"
         """#
     }
@@ -210,6 +235,8 @@ enum SudoersInstaller {
     GLOBAL_DNS_KEY="\#(globalDNSStateKey)"
     # 路径写死，不需要记账
     READY_FILE="/tmp/xdvpn-dns-proxy.ready"
+    # 应用在连接前写入的自定义 DNS（IPv4，一行一个）
+    DNS_CONF="/tmp/xdvpn-dns.conf"
     # 必须活过重启：见 SudoersInstaller.persistentStateDir 的说明
     SYSPROXY_STATE="\#(sysproxyStatePath)"
 
@@ -354,9 +381,16 @@ enum SudoersInstaller {
         fi
 
         # 5) DNS
-        if [ -f "$DOMAIN_CONF" ] && [ -n "${INTERNAL_IP4_DNS:-}" ]; then
+        # 账户里配置了 DNS 时优先使用；否则沿用服务器下发的 INTERNAL_IP4_DNS。
+        # 两者都没有 → 完全不动系统 DNS（保持用户的系统解析）。
+        CUSTOM_DNS=""
+        if [ -f "$DNS_CONF" ]; then
+            CUSTOM_DNS="$(tr '\n' ' ' < "$DNS_CONF" 2>/dev/null | sed 's/[[:space:]]*$//')"
+        fi
+        EFFECTIVE_DNS="${CUSTOM_DNS:-${INTERNAL_IP4_DNS:-}}"
+        if [ -f "$DOMAIN_CONF" ] && [ -n "$EFFECTIVE_DNS" ]; then
             # 域名分流：fork dns-proxy，不做全局 DNS 注入
-            VPN_DNS=$(echo "$INTERNAL_IP4_DNS" | awk '{print $1}')
+            VPN_DNS=$(echo "$EFFECTIVE_DNS" | awk '{print $1}')
             DNS_PROXY="\#(dnsProxyPath)"
             if [ -x "$DNS_PROXY" ]; then
                 # 杀掉上一次残留的 dns-proxy（升级、异常退出等场景可能留下孤儿进程占住端口 53）
@@ -388,11 +422,11 @@ enum SudoersInstaller {
                     rm -f "$READY"
                 fi
             fi
-        elif [ -n "${INTERNAL_IP4_DNS:-}" ]; then
+        elif [ -n "$EFFECTIVE_DNS" ]; then
             # 原有全局 DNS 注入（无域名分流时）
             SCUTIL_KEY="$GLOBAL_DNS_KEY"
             DNS_VALUES="*"
-            for d in $INTERNAL_IP4_DNS; do
+            for d in $EFFECTIVE_DNS; do
                 DNS_VALUES="$DNS_VALUES $d"
             done
             DOMAIN="${CISCO_DEF_DOMAIN:-}"

@@ -276,17 +276,65 @@ private struct ConnectionDurationText: NSViewRepresentable {
 
 private struct AccountSection: View {
     @EnvironmentObject var vpn: VPNController
+    @State private var isRenaming = false
+    @State private var renameDraft = ""
 
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(icon: "person.crop.circle", title: "账户")
 
+                // 账户切换 + 管理。连接中/已连接时统一禁用，避免换掉底层正在用的凭据。
+                HStack(spacing: 8) {
+                    Picker("", selection: profileSelection) {
+                        ForEach(vpn.profiles) { profile in
+                            Text(profile.displayName).tag(profile.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(maxWidth: 220)
+
+                    Menu {
+                        Button("新建账户") { vpn.addProfile() }
+                        Button("复制当前账户") { vpn.duplicateSelectedProfile() }
+                            .disabled(vpn.selectedProfile == nil)
+                        Button("重命名当前账户…") {
+                            renameDraft = vpn.selectedProfile?.name ?? ""
+                            isRenaming = true
+                        }
+                        .disabled(vpn.selectedProfile == nil)
+                        Divider()
+                        Button("删除当前账户", role: .destructive) {
+                            vpn.deleteSelectedProfile()
+                        }
+                        .disabled(vpn.profiles.count <= 1 || vpn.selectedProfile == nil)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 13))
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.borderless)
+                    .fixedSize()
+                    .help("账户管理")
+
+                    Spacer()
+                }
+                .disabled(vpn.isConnected || vpn.isBusy)
+
                 VStack(spacing: 8) {
                     FieldRow(icon: "network", placeholder: "服务器地址（如 vpn.example.com）", text: $vpn.server)
                     FieldRow(icon: "person.2", placeholder: "认证组（可选，登录要选组时填）", text: $vpn.authGroup)
                     FieldRow(icon: "person", placeholder: "用户名", text: $vpn.user)
                     FieldRow(icon: "key", placeholder: "密码", text: $vpn.password, secure: true)
+                    // 留空 = 不改系统 DNS：内核模式沿用服务器下发的 DNS，代理模式由客户端本地解析。
+                    FieldRow(
+                        icon: "globe",
+                        placeholder: "DNS 服务器（可选，如 10.40.179.5）",
+                        text: $vpn.dnsServers
+                    )
+                    .help("多个用逗号或空格分隔，仅支持 IPv4。留空则使用系统 DNS / 服务器下发的 DNS。")
                 }
                 .disabled(vpn.isConnected || vpn.isBusy)
 
@@ -312,6 +360,54 @@ private struct AccountSection: View {
                     .disabled(vpn.isConnected || vpn.isBusy)
                 }
 
+                // openconnect 9.x 已移除 --no-cert-check，自签名/私有 CA 的网关只能用
+                // --servercert 固定指纹。勾选后首次连接自动从报错里学习指纹并重连。
+                HStack(spacing: 6) {
+                    Toggle("信任服务器证书", isOn: $vpn.trustServerCertificate)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.system(size: 12))
+                        .disabled(vpn.isConnected || vpn.isBusy)
+                        .help("首次连接会自动记录服务器证书指纹，之后只接受同一张证书")
+                    if vpn.trustServerCertificate {
+                        if let pin = vpn.selectedProfile?.serverCertPin, !pin.isEmpty {
+                            Text("已记录指纹")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                                .help(pin)
+                            Button("清除") {
+                                vpn.clearServerCertPin()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 10))
+                            .disabled(vpn.isConnected || vpn.isBusy)
+                            .help("服务器更换证书后，清除旧指纹再重连")
+                        } else {
+                            Text("首次连接后自动记录")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    Spacer()
+                }
+
+                // 二次验证码（OTP）：连接前弹窗输入，不保存。自动连接无法输入验证码，
+                // 开启后该账户的启动/Wi-Fi 按需/掉线重连都会被跳过。
+                HStack(spacing: 6) {
+                    Toggle("需要二次验证码", isOn: $vpn.requiresOTP)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.system(size: 12))
+                        .disabled(vpn.isConnected || vpn.isBusy)
+                        .help("每次连接前弹窗输入验证码，不保存；自动连接会跳过该账户")
+                    if vpn.requiresOTP {
+                        Text("每次连接前输入，不保存")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                }
+
                 // 启动时自动连接 —— 远程维护机器（SSH 上去开机）的常见诉求。
                 // 必须配合"记住密码"才有意义（否则启动时密码栏为空，canConnect=false 静默跳过）。
                 HStack(spacing: 6) {
@@ -329,6 +425,20 @@ private struct AccountSection: View {
                 }
             }
         }
+        .alert("重命名账户", isPresented: $isRenaming) {
+            TextField("账户名称", text: $renameDraft)
+            Button("取消", role: .cancel) {}
+            Button("保存") { vpn.renameSelectedProfile(to: renameDraft) }
+        } message: {
+            Text("留空时显示为「用户名@服务器」。")
+        }
+    }
+
+    private var profileSelection: Binding<UUID> {
+        Binding(
+            get: { vpn.selectedProfileID ?? vpn.profiles.first?.id ?? UUID() },
+            set: { vpn.selectProfile($0) }
+        )
     }
 }
 

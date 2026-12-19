@@ -90,6 +90,79 @@ final class OpenConnectWrapperTests: XCTestCase {
         XCTAssertEqual(missing.arguments, [])
     }
 
+    func test_serverCertIsPassedAsOneArgument() throws {
+        let pin = "pin-sha256:kwZfgPVNRjimpPZuVIWDkH35RQCy5PJIlFh6S0tqR8w="
+        let result = try runWrapper([
+            "--protocol", "anyconnect", "--user", "alice",
+            "--servercert", pin, "--server", "vpn.example.com",
+        ])
+
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(result.arguments, [
+            "--background",
+            "--cafile=\(caFile.path)",
+            "--pid-file=/tmp/xdvpn.pid",
+            "--script=\(routeScript.path)",
+            "--protocol=anyconnect",
+            "--passwd-on-stdin",
+            "--user=alice",
+            "--servercert=\(pin)",
+            "--non-inter",
+            "--",
+            "vpn.example.com",
+        ])
+    }
+
+    func test_serverCertRejectsInvalidOrSmuggledValues() throws {
+        let marker = workDir.appendingPathComponent("smuggled")
+        for pin in [
+            "",
+            "sha256:abcdef",
+            "pin-sha256:short=",
+            "pin-sha256:kwZfgPVNRjimpPZuVIWDkH35RQCy5PJIlFh6S0tqR8w= --script=/usr/bin/true",
+            "$(touch \(marker.path))",
+            "`touch \(marker.path)`",
+        ] {
+            let result = try runWrapper([
+                "--protocol", "anyconnect", "--user", "alice",
+                "--servercert", pin, "--server", "vpn.example.com",
+            ])
+
+            XCTAssertEqual(result.status, 64, pin)
+            XCTAssertEqual(result.arguments, [], pin)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func test_missingServerCertValueIsRejected() throws {
+        let result = try runWrapper([
+            "--protocol", "anyconnect", "--user", "alice",
+            "--server", "vpn.example.com", "--servercert",
+        ])
+        XCTAssertEqual(result.status, 64)
+        XCTAssertEqual(result.arguments, [])
+    }
+
+    func test_otpOnStdinDropsNonInteractive() throws {
+        let result = try runWrapper([
+            "--protocol", "fortinet", "--user", "alice",
+            "--otp-on-stdin", "--server", "vpn.example.com",
+        ])
+
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(result.arguments, [
+            "--background",
+            "--cafile=\(caFile.path)",
+            "--pid-file=/tmp/xdvpn.pid",
+            "--script=\(routeScript.path)",
+            "--protocol=fortinet",
+            "--passwd-on-stdin",
+            "--user=alice",
+            "--",
+            "vpn.example.com",
+        ])
+    }
+
     func test_unknownOptionsAreStillRejected() throws {
         let result = try runWrapper([
             "--protocol", "anyconnect", "--user", "alice",
@@ -101,7 +174,7 @@ final class OpenConnectWrapperTests: XCTestCase {
 
     func test_helperVersionWasBumpedWithTheWrapperChange() throws {
         let installer = try source("Sources/XDVPN/SudoersInstaller.swift")
-        XCTAssertTrue(installer.contains("static let helperVersion = 15"))
+        XCTAssertTrue(installer.contains("static let helperVersion = 18"))
     }
 
     // MARK: - Harness
