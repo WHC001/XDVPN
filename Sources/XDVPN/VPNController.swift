@@ -53,9 +53,20 @@ final class VPNController: ObservableObject {
     // 这些字段属于「当前账户」。任何一次编辑都要回写到 profiles 里，
     // 保证切换账户时不会丢掉还没连接过的改动。
     @Published var protocolName: String = "anyconnect" {
-        didSet { formFieldChanged() }
+        didSet {
+            formFieldChanged()
+            // EasyConnect 引擎不创建 utun，只能通过本地 SOCKS5 工作，
+            // 另外两种内核模式对它没有意义。
+            if engine == .easyconnect, runningMode != .proxy {
+                runningMode = .proxy
+            }
+        }
     }
     @Published var server: String = "" {
+        didSet { formFieldChanged() }
+    }
+    /// 服务端端口，仅 EasyConnect 引擎使用；openconnect 的端口写在服务器地址里。
+    @Published var serverPort: Int = 443 {
         didSet { formFieldChanged() }
     }
     /// 认证组，可选。服务器登录页有「组」下拉框时才需要填。
@@ -198,6 +209,8 @@ final class VPNController: ObservableObject {
     /// 兼容旧调用方：内部代码大量用 useProxyMode/splitEnabled 这两个 bool，
     /// 通过 computed property 派生，保留单一数据源（runningMode）
     var useProxyMode: Bool { runningMode == .proxy }
+    /// 当前协议对应的引擎。`protocolName` 是唯一数据源，见 `VPNEngine`。
+    var engine: VPNEngine { VPNEngine(protocolName: protocolName) }
     var splitEnabled: Bool {
         get { runningMode == .split }
         set {
@@ -434,6 +447,7 @@ final class VPNController: ObservableObject {
             name: name,
             protocolName: current.protocolName,
             server: current.server,
+            serverPort: current.serverPort,
             authGroup: current.authGroup,
             user: current.user,
             rememberPassword: current.rememberPassword,
@@ -488,6 +502,7 @@ final class VPNController: ObservableObject {
         var updated = profiles[index]
         updated.protocolName = protocolName
         updated.server = server
+        updated.serverPort = serverPort
         updated.authGroup = authGroup
         updated.user = user
         updated.rememberPassword = rememberPassword
@@ -523,6 +538,7 @@ final class VPNController: ObservableObject {
         isApplyingProfile = true
         protocolName = profile.protocolName
         server = profile.server
+        serverPort = profile.serverPort
         authGroup = profile.authGroup
         user = profile.user
         rememberPassword = profile.rememberPassword
@@ -553,6 +569,7 @@ final class VPNController: ObservableObject {
         let d = UserDefaults.standard
         d.set(protocolName, forKey: "xdvpn.protocol")
         d.set(server, forKey: "xdvpn.server")
+        d.set(serverPort, forKey: "xdvpn.serverPort")
         d.set(authGroup, forKey: "xdvpn.authGroup")
         d.set(user, forKey: "xdvpn.user")
         d.set(rememberPassword, forKey: "xdvpn.remember")
@@ -579,6 +596,8 @@ final class VPNController: ObservableObject {
         let d = UserDefaults.standard
         protocolName = d.string(forKey: "xdvpn.protocol") ?? "anyconnect"
         server = d.string(forKey: "xdvpn.server") ?? ""
+        let savedServerPort = d.integer(forKey: "xdvpn.serverPort")
+        serverPort = (1...65535).contains(savedServerPort) ? savedServerPort : 443
         authGroup = d.string(forKey: "xdvpn.authGroup") ?? ""
         user = d.string(forKey: "xdvpn.user") ?? ""
         rememberPassword = d.object(forKey: "xdvpn.remember") as? Bool ?? true
@@ -623,6 +642,7 @@ final class VPNController: ObservableObject {
             let migrated = VPNProfile(
                 protocolName: protocolName,
                 server: server,
+                serverPort: serverPort,
                 authGroup: authGroup,
                 user: user,
                 rememberPassword: rememberPassword,
@@ -637,6 +657,11 @@ final class VPNController: ObservableObject {
         // 选中账户是配置的唯一来源；密码由 applyProfile 从 Keychain 重新读取。
         if let profile = selectedProfile {
             applyProfile(profile)
+        }
+        // 账户里的协议可能把模式从内核模式改回纯代理（EasyConnect 的限制），
+        // 但上面按 key 读出来的 runningMode 会覆盖掉 didSet 的结果，这里再收敛一次。
+        if engine == .easyconnect {
+            runningMode = .proxy
         }
     }
 
@@ -762,8 +787,8 @@ final class VPNController: ObservableObject {
     }
 
     var canConnect: Bool {
-        // 纯代理模式不需要 sudo（openconnect 以用户身份跑，不创建 utun）
-        let sudoOK = useProxyMode || sudoConfigured
+        // 纯代理模式和 EasyConnect 都不需要 sudo
+        let sudoOK = useProxyMode || sudoConfigured || engine == .easyconnect
         return sudoOK && !server.isEmpty && !user.isEmpty && !password.isEmpty
             && !isBusy && !isConnected
     }
@@ -1144,6 +1169,16 @@ final class VPNController: ObservableObject {
         }
     }
 
+    /// 深信服官方客户端是否在运行。服务端按账号只保留一个会话，同时在线的后果是互踢，
+    /// 所以 EasyConnect 引擎连接前必须检查，但不去结束别人的进程。
+    private func isOfficialEasyConnectRunning() -> Bool {
+        let bundleIDs: Set<String> = ["com.sangfor.Easyconnect", "com.sangfor.EasyConnect"]
+        return NSWorkspace.shared.runningApplications.contains { app in
+            guard let id = app.bundleIdentifier else { return false }
+            return bundleIDs.contains(id)
+        }
+    }
+
     /// 启动后调用：如果用户开了"启动时自动连接"且凭据齐全，就发起一次连接。
     /// 给 init 里的 self-heal cleanup 一点时间跑完，再走正常 connect 流程
     /// （connect 内部会再做一次 cleanup，所以即便 cleanup 还没跑完也安全）。
@@ -1172,6 +1207,15 @@ final class VPNController: ObservableObject {
         if silent, isWiFiPolicyBlockingAutomaticConnect(trigger: "自动连接") { return }
         guard canConnect else { return }
 
+        // 深信服服务端按账号只保留一个会话：官方客户端在线时再连会把用户顶下线，
+        // 所以这里直接拒绝，不去动别人的进程。
+        if engine == .easyconnect, isOfficialEasyConnectRunning() {
+            cancelAutoReconnect()
+            statusText = "官方 EasyConnect 客户端正在运行，请先退出后再连接"
+            appLog(.warn, "检测到官方 EasyConnect 客户端，已阻止发起连接（同账号会互踢）")
+            return
+        }
+
         // 需要二次验证码的账户：手动连接先收码；自动连接（启动 / Wi-Fi 按需 / 掉线重连）
         // 无人值守，无法输入验证码 → 直接跳过并提示用户手动连接。
         var pendingOTP: String?
@@ -1193,10 +1237,12 @@ final class VPNController: ObservableObject {
         isBusy = true
         isConnecting = true
         statusText = silent ? "正在自动重连…" : "正在连接…"
-        let mode = runningMode
+        let mode: RunningMode = engine == .easyconnect ? .proxy : runningMode
         appLog(.info, silent ? "开始自动重连（\(mode.label)）" : "用户发起连接（\(mode.label)）")
 
         let p = protocolName, s = server, g = authGroup, u = user, pw = password
+        let port = serverPort
+        let currentEngine = engine
         let otp = pendingOTP
         let remember = rememberPassword
         let trustCert = trustServerCertificate
@@ -1228,7 +1274,14 @@ final class VPNController: ObservableObject {
                 }
                 if !silent { try await BiometricGate.ensure() }
                 let learnedPin: String?
-                if proxyMode {
+                if currentEngine == .easyconnect {
+                    // EasyConnect 不需要 root helper：用户态进程直接暴露 SOCKS5。
+                    _ = try EasyConnectRunner.connect(
+                        server: s, port: port, user: u, password: pw,
+                        otp: otp, socksPort: socksPort
+                    )
+                    learnedPin = nil
+                } else if proxyMode {
                     if rootCleanupRequired { try OpenConnectRunner.cleanup() }
                     guard !Task.isCancelled else { return }
                     learnedPin = try OpenConnectRunner.connectProxyMode(
@@ -1291,10 +1344,11 @@ final class VPNController: ObservableObject {
                     self.isConnected = true
                     self.connectedAt = now
                     if proxyMode {
-                        // 纯代理模式：ocproxy 已在 socksPort 暴露 SOCKS5
-                        self.statusText = "已连接（纯代理 · SOCKS5 127.0.0.1:\(socksPort)）"
+                        // 纯代理模式：ocproxy / zju-connect 已在 socksPort 暴露 SOCKS5
+                        let label = currentEngine == .easyconnect ? "EasyConnect" : "纯代理"
+                        self.statusText = "已连接（\(label) · SOCKS5 127.0.0.1:\(socksPort)）"
                         self.socks5Active = true
-                        appLog(.info, "已连接（纯代理 · SOCKS5 127.0.0.1:\(socksPort)）")
+                        appLog(.info, self.statusText)
                     } else {
                         // 分流 / 全局模式：kernel 路由自动接管，不再启 Swift Socks5Proxy
                         self.parseSessionFile()
@@ -1497,9 +1551,16 @@ final class VPNController: ObservableObject {
     private func pollTick() {
         guard isConnected else { return }
 
-        // 按当前模式检查对应的 openconnect 进程是否还活着
+        // 按当前模式检查对应的 VPN 进程是否还活着
         let mode = activeMode ?? runningMode
-        let running = mode == .proxy ? OpenConnectRunner.isProxyModeRunning : OpenConnectRunner.isRunning
+        let running: Bool
+        if mode == .proxy {
+            running = engine == .easyconnect
+                ? EasyConnectRunner.isRunning
+                : OpenConnectRunner.isProxyModeRunning
+        } else {
+            running = OpenConnectRunner.isRunning
+        }
         if isConnected, running, mode != .proxy {
             // 标准模式才采流量/解析 session；纯代理模式拿不到这些数据。
             // openconnect 长时间运行中可能内部重连并换一个 utun，session 文件是最新来源。
@@ -1894,6 +1955,7 @@ final class VPNController: ObservableObject {
         lines.append("XDVPN 连接诊断")
         lines.append("协议\t\(protocolName)")
         lines.append("服务器\t\(server)")
+        if engine == .easyconnect { lines.append("端口\t\(serverPort)") }
         if let gw = vpnGateway { lines.append("网关\t\(gw)") }
         if let iface = tunnelInterface { lines.append("接口\t\(iface)") }
         if let ip = tunnelIP { lines.append("地址\t\(ip)") }

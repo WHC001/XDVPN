@@ -598,7 +598,7 @@ extension AppDelegate: NSMenuDelegate {
     private func makeProtocolSubmenu() -> NSMenuItem {
         let parent = NSMenuItem(title: "协议", action: nil, keyEquivalent: "")
         let sub = NSMenu(title: "协议")
-        for p in OpenConnectRunner.protocols {
+        for p in OpenConnectRunner.selectableProtocols {
             let item = NSMenuItem(title: p, action: #selector(menuSelectProtocol(_:)), keyEquivalent: "")
             item.target = self
             item.state = (p == controller.protocolName) ? .on : .off
@@ -623,7 +623,9 @@ extension AppDelegate: NSMenuDelegate {
             item.target = self
             item.state = (controller.runningMode == mode) ? .on : .off
             item.representedObject = mode.rawValue
+            // EasyConnect 没有内核隧道，只允许纯代理模式。
             item.isEnabled = modeChangeAllowed
+                && (mode == .proxy || controller.engine != .easyconnect)
             sub.addItem(item)
         }
 

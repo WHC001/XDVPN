@@ -325,16 +325,32 @@ private struct AccountSection: View {
 
                 VStack(spacing: 8) {
                     FieldRow(icon: "network", placeholder: "服务器地址（如 vpn.example.com）", text: $vpn.server)
-                    FieldRow(icon: "person.2", placeholder: "认证组（可选，登录要选组时填）", text: $vpn.authGroup)
-                    FieldRow(icon: "person", placeholder: "用户名", text: $vpn.user)
-                    FieldRow(icon: "key", placeholder: "密码", text: $vpn.password, secure: true)
-                    // 留空 = 不改系统 DNS：内核模式沿用服务器下发的 DNS，代理模式由客户端本地解析。
-                    FieldRow(
-                        icon: "globe",
-                        placeholder: "DNS 服务器（可选，如 10.40.179.5）",
-                        text: $vpn.dnsServers
-                    )
-                    .help("多个用逗号或空格分隔，仅支持 IPv4。留空则使用系统 DNS / 服务器下发的 DNS。")
+                    if vpn.engine == .easyconnect {
+                        // 深信服网关常用非 443 端口（如 44300），必须单独填写。
+                        FieldRow(icon: "number", placeholder: "端口（默认 443）", text: $portDraft)
+                            .help("深信服网关的 HTTPS 端口，常见 443 或 44300")
+                            .onAppear { portDraft = String(vpn.serverPort) }
+                            .onChange(of: portDraft) { _, newValue in
+                                guard let value = Int(newValue), (1...65535).contains(value) else { return }
+                                vpn.serverPort = value
+                            }
+                            .onChange(of: vpn.serverPort) { _, newValue in
+                                if portDraft != String(newValue) { portDraft = String(newValue) }
+                            }
+                        FieldRow(icon: "person", placeholder: "用户名", text: $vpn.user)
+                        FieldRow(icon: "key", placeholder: "密码", text: $vpn.password, secure: true)
+                    } else {
+                        FieldRow(icon: "person.2", placeholder: "认证组（可选，登录要选组时填）", text: $vpn.authGroup)
+                        FieldRow(icon: "person", placeholder: "用户名", text: $vpn.user)
+                        FieldRow(icon: "key", placeholder: "密码", text: $vpn.password, secure: true)
+                        // 留空 = 不改系统 DNS：内核模式沿用服务器下发的 DNS，代理模式由客户端本地解析。
+                        FieldRow(
+                            icon: "globe",
+                            placeholder: "DNS 服务器（可选，如 10.40.179.5）",
+                            text: $vpn.dnsServers
+                        )
+                        .help("多个用逗号或空格分隔，仅支持 IPv4。留空则使用系统 DNS / 服务器下发的 DNS。")
+                    }
                 }
                 .disabled(vpn.isConnected || vpn.isBusy)
 
@@ -349,7 +365,7 @@ private struct AccountSection: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Picker("", selection: $vpn.protocolName) {
-                        ForEach(OpenConnectRunner.protocols, id: \.self) { p in
+                        ForEach(OpenConnectRunner.selectableProtocols, id: \.self) { p in
                             Text(p).tag(p)
                         }
                     }
@@ -360,35 +376,49 @@ private struct AccountSection: View {
                     .disabled(vpn.isConnected || vpn.isBusy)
                 }
 
-                // openconnect 9.x 已移除 --no-cert-check，自签名/私有 CA 的网关只能用
-                // --servercert 固定指纹。勾选后首次连接自动从报错里学习指纹并重连。
-                HStack(spacing: 6) {
-                    Toggle("信任服务器证书", isOn: $vpn.trustServerCertificate)
-                        .toggleStyle(.checkbox)
-                        .controlSize(.small)
-                        .font(.system(size: 12))
-                        .disabled(vpn.isConnected || vpn.isBusy)
-                        .help("首次连接会自动记录服务器证书指纹，之后只接受同一张证书")
-                    if vpn.trustServerCertificate {
-                        if let pin = vpn.selectedProfile?.serverCertPin, !pin.isEmpty {
-                            Text("已记录指纹")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
-                                .help(pin)
-                            Button("清除") {
-                                vpn.clearServerCertPin()
-                            }
-                            .buttonStyle(.link)
+                if vpn.engine == .easyconnect {
+                    // zju-connect 固定 InsecureSkipVerify，证书校验没有开关，这里必须如实说明。
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.open")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Text("EasyConnect 引擎不校验服务端证书")
                             .font(.system(size: 10))
-                            .disabled(vpn.isConnected || vpn.isBusy)
-                            .help("服务器更换证书后，清除旧指纹再重连")
-                        } else {
-                            Text("首次连接后自动记录")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
-                        }
+                            .foregroundStyle(.tertiary)
+                        Spacer()
                     }
-                    Spacer()
+                    .help("zju-connect 内置跳过 TLS 校验，无法通过指纹固定服务端身份")
+                } else {
+                    // openconnect 9.x 已移除 --no-cert-check，自签名/私有 CA 的网关只能用
+                    // --servercert 固定指纹。勾选后首次连接自动从报错里学习指纹并重连。
+                    HStack(spacing: 6) {
+                        Toggle("信任服务器证书", isOn: $vpn.trustServerCertificate)
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
+                            .font(.system(size: 12))
+                            .disabled(vpn.isConnected || vpn.isBusy)
+                            .help("首次连接会自动记录服务器证书指纹，之后只接受同一张证书")
+                        if vpn.trustServerCertificate {
+                            if let pin = vpn.selectedProfile?.serverCertPin, !pin.isEmpty {
+                                Text("已记录指纹")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                                    .help(pin)
+                                Button("清除") {
+                                    vpn.clearServerCertPin()
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 10))
+                                .disabled(vpn.isConnected || vpn.isBusy)
+                                .help("服务器更换证书后，清除旧指纹再重连")
+                            } else {
+                                Text("首次连接后自动记录")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        Spacer()
+                    }
                 }
 
                 // 二次验证码（OTP）：连接前弹窗输入，不保存。自动连接无法输入验证码，
@@ -434,6 +464,9 @@ private struct AccountSection: View {
         }
     }
 
+    /// 端口输入用独立 draft：清空重输时不会因为非法中间值立刻跳回默认值。
+    @State private var portDraft = ""
+
     private var profileSelection: Binding<UUID> {
         Binding(
             get: { vpn.selectedProfileID ?? vpn.profiles.first?.id ?? UUID() },
@@ -466,7 +499,14 @@ private struct ModeSection: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .disabled(vpn.isBusy)
+                .disabled(vpn.isBusy || vpn.engine == .easyconnect)
+
+                if vpn.engine == .easyconnect {
+                    Text("EasyConnect 只支持纯代理模式：分流规则由服务端下发，不接入本地路由")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 Text(currentSummary)
                     .font(.system(size: 11))
@@ -921,7 +961,7 @@ private struct ProxySection: View {
                     Image(systemName: "personalhotspot")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Design.accentDeep)
-                    Text("SOCKS5 出口（ocproxy）")
+                    Text(vpn.engine == .easyconnect ? "SOCKS5 出口（zju-connect）" : "SOCKS5 出口（ocproxy）")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
                     statusBadge
@@ -946,7 +986,9 @@ private struct ProxySection: View {
                     .textSelection(.enabled)
 
                 if !vpn.isConnected {
-                    Text("VPN 连接后 ocproxy 自动启动")
+                    Text(vpn.engine == .easyconnect
+                         ? "VPN 连接后 zju-connect 自动启动"
+                         : "VPN 连接后 ocproxy 自动启动")
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                 }

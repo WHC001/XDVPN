@@ -8,6 +8,8 @@ public struct VPNProfile: Codable, Identifiable, Equatable, Sendable {
     public var name: String
     public var protocolName: String
     public var server: String
+    /// 服务端端口。仅 EasyConnect 引擎使用（openconnect 直接写在 server 里）。
+    public var serverPort: Int
     /// 认证组，可选。服务器登录页有「组」下拉框时才需要填。
     public var authGroup: String
     public var user: String
@@ -28,6 +30,7 @@ public struct VPNProfile: Codable, Identifiable, Equatable, Sendable {
         name: String = "",
         protocolName: String = "anyconnect",
         server: String = "",
+        serverPort: Int = 443,
         authGroup: String = "",
         user: String = "",
         rememberPassword: Bool = true,
@@ -40,6 +43,7 @@ public struct VPNProfile: Codable, Identifiable, Equatable, Sendable {
         self.name = name
         self.protocolName = protocolName
         self.server = server
+        self.serverPort = serverPort
         self.authGroup = authGroup
         self.user = user
         self.rememberPassword = rememberPassword
@@ -50,18 +54,20 @@ public struct VPNProfile: Codable, Identifiable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, protocolName, server, authGroup, user, rememberPassword
+        case id, name, protocolName, server, serverPort, authGroup, user, rememberPassword
         case trustServerCert, serverCertPin, requiresOTP, dnsServers
     }
 
-    /// 旧版本没有证书/OTP/DNS 字段；缺失时按「不信任、未记录指纹、不需要验证码、
-    /// 不指定 DNS」处理，避免账户列表整体解码失败。
+    /// 旧版本没有证书/OTP/DNS/端口字段；缺失时按「不信任、未记录指纹、不需要验证码、
+    /// 不指定 DNS、443 端口」处理，避免账户列表整体解码失败。
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         protocolName = try c.decode(String.self, forKey: .protocolName)
         server = try c.decode(String.self, forKey: .server)
+        let port = try c.decodeIfPresent(Int.self, forKey: .serverPort) ?? 443
+        serverPort = (1...65535).contains(port) ? port : 443
         authGroup = try c.decode(String.self, forKey: .authGroup)
         user = try c.decode(String.self, forKey: .user)
         rememberPassword = try c.decode(Bool.self, forKey: .rememberPassword)

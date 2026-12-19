@@ -71,6 +71,10 @@ enum OpenConnectRunner {
 
     static let protocols = ["anyconnect", "nc", "gp", "pulse", "f5", "fortinet", "array"]
 
+    /// UI 可选协议：上面这些标准协议 + EasyConnect 引擎。
+    /// `protocols` 本身仍是 openconnect 的白名单，EasyConnect 不能混进去。
+    static var selectableProtocols: [String] { protocols + [EasyConnectRunner.protocolName] }
+
     // MARK: - Connect
 
     /// 清掉旧隧道后启动 openconnect。--background 让它在建好隧道、跑完 route-script 之后再 fork。
@@ -544,6 +548,10 @@ enum OpenConnectRunner {
     /// 现实里 openconnect 死了 ocproxy 不一定跟着死（pipe 闭了 ocproxy 也可能继续 listen），
     /// 所以两个都得显式清掉
     static func disconnectProxyMode() {
+        // 纯代理模式有两个实现（ocproxy / zju-connect），调用方把它们当成同一类残留清理，
+        // 这样网络切换、休眠、取消连接等路径不会漏掉 EasyConnect 的子进程。
+        EasyConnectRunner.disconnect()
+
         // 1) 拿 openconnect 的 pid 从 pid-file 中
         let ocPid: pid_t? = {
             guard let s = try? String(contentsOfFile: proxyModePidPath, encoding: .utf8) else { return nil }

@@ -112,6 +112,8 @@ final class DebugServer {
             "authGroup": vpn.authGroup,
             "user": vpn.user,
             "protocol": vpn.protocolName,
+            "engine": vpn.engine.rawValue,
+            "serverPort": vpn.serverPort,
             "splitEnabled": vpn.splitEnabled,
             "splitDomains": vpn.splitDomains,
             "sudoConfigured": vpn.sudoConfigured,
